@@ -55,12 +55,16 @@ public partial class MainWindow : Window
     private Forms.NotifyIcon? _trayIcon;
     private string _selectedMonitorDeviceName = string.Empty;
     private bool _shutdownRequested;
-    private bool _restoringDesktopWindows;
+    private bool _desktopMenuVisible = true;
 
     public MainWindow()
     {
         InitializeComponent();
-        SourceInitialized += (_, _) => WindowStyles.HideFromAltTab(this);
+        SourceInitialized += (_, _) =>
+        {
+            WindowStyles.HideFromAltTab(this);
+            WindowStyles.PrepareDesktopLayer(this);
+        };
         InitializeProfiles();
         LoadSettings();
         Localization.SetLanguage(_languageCode);
@@ -80,11 +84,12 @@ public partial class MainWindow : Window
     private void Window_Loaded(object sender, RoutedEventArgs e)
     {
         var area = GetSelectedWorkArea();
-        Left = area.Left + 18; Top = area.Top + 18;
-        MinWidth = Math.Min(710, Math.Max(360, area.Width - 36));
-        Width = Math.Max(MinWidth, Math.Min(900, area.Width - 36));
-        if (Width < 720) { SearchBox.Visibility = Visibility.Collapsed; FileCount.Visibility = Visibility.Collapsed; }
-        Activate();
+        var scale = GetSelectedMonitorScale();
+        MinWidth = Math.Min(520, Math.Max(360, area.Width / scale - 36));
+        Width = Math.Max(MinWidth, Math.Min(620, area.Width / scale - 36));
+        WindowStyles.SendToDesktopLayer(this);
+        WindowStyles.SetHostedMonitorScale(this, scale);
+        WindowStyles.MoveToScreenPosition(this, area.Left + 18, area.Top + 18);
         _desktopIconView = FindDesktopIconView();
         if (_desktopIconView != IntPtr.Zero && IsWindowVisible(_desktopIconView))
         {
@@ -97,32 +102,13 @@ public partial class MainWindow : Window
         UpdateProfileTooltip();
         SyncAudioVisualizerButton();
         if (_audioVisualizerEnabled) StartAudioVisualizer();
-        Dispatcher.BeginInvoke(new Action(() => WindowStyles.HideFromAltTab(this)), System.Windows.Threading.DispatcherPriority.Loaded);
         Subtitle.Text = Localization.Get("Subtitle");
         RefreshBoard();
     }
 
     private void Window_StateChanged(object? sender, EventArgs e)
     {
-        if (!_workspaceReady || _restoringDesktopWindows || WindowState != WindowState.Minimized) return;
-        KeepDesktopWidgetsVisible();
-    }
-
-    private void KeepDesktopWidgetsVisible()
-    {
-        if (_restoringDesktopWindows) return;
-        _restoringDesktopWindows = true;
-        Dispatcher.BeginInvoke(new Action(() =>
-        {
-            try
-            {
-                if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-                WindowStyles.SendToDesktopLayer(this);
-                foreach (var fence in _fenceWindows.Values) fence.KeepVisibleOnDesktop();
-                _audioVisualizerWindow?.KeepVisibleOnDesktop();
-            }
-            finally { _restoringDesktopWindows = false; }
-        }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        // Desktop HwndSource surfaces are independent from this hidden WPF wrapper.
     }
 
     private void SetDesktopIconsVisible(bool visible)
@@ -148,29 +134,33 @@ public partial class MainWindow : Window
     {
         if (_shutdownRequested) return;
         e.Cancel = true;
-        Hide();
+        HideDesktopMenu();
     }
 
-    private void Close_Click(object sender, RoutedEventArgs e) { Hide(); }
+    private void Close_Click(object sender, RoutedEventArgs e) { HideDesktopMenu(); }
     private void AudioVisualizerButton_Click(object sender, RoutedEventArgs e) { ToggleAudioVisualizer(); }
 
     private void InitializeTrayIcon()
     {
         if (_trayIcon != null) return;
         var menu = new Forms.ContextMenuStrip();
-        menu.Opening += (_, _) => PopulateTrayMenu(menu);
         _trayIcon = new Forms.NotifyIcon
         {
             Text = "your Aemeath",
             Icon = LoadTrayIcon(),
-            Visible = true,
-            ContextMenuStrip = menu
+            Visible = true
         };
         _trayIcon.MouseClick += (_, e) =>
         {
             if (e.Button != Forms.MouseButtons.Left) return;
-            if (IsVisible) Hide();
+            if (_desktopMenuVisible) HideDesktopMenu();
             else ShowDesktopMenu();
+        };
+        _trayIcon.MouseUp += (_, e) =>
+        {
+            if (e.Button != Forms.MouseButtons.Right) return;
+            PopulateTrayMenu(menu);
+            menu.Show(Forms.Cursor.Position);
         };
     }
 
@@ -191,18 +181,27 @@ public partial class MainWindow : Window
 
     private void ShowDesktopMenu()
     {
-        Show();
+        _desktopMenuVisible = true;
+        WindowStyles.SetHostedVisible(this, true);
+        if (!WindowStyles.HasHostedVisual(this)) Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         WindowStyles.SendToDesktopLayer(this);
+    }
+
+    private void HideDesktopMenu()
+    {
+        _desktopMenuVisible = false;
+        WindowStyles.SetHostedVisible(this, false);
+        Hide();
     }
 
     private void PopulateTrayMenu(Forms.ContextMenuStrip menu)
     {
         menu.Items.Clear();
-        var toolbar = new Forms.ToolStripMenuItem(IsVisible ? Localization.Get("HideDesktopMenu") : Localization.Get("ShowDesktopMenu"), null, (_, _) =>
+        var toolbar = new Forms.ToolStripMenuItem(_desktopMenuVisible ? Localization.Get("HideDesktopMenu") : Localization.Get("ShowDesktopMenu"), null, (_, _) =>
         {
-            if (IsVisible) Hide(); else ShowDesktopMenu();
-        }) { Checked = IsVisible, CheckOnClick = false };
+            if (_desktopMenuVisible) HideDesktopMenu(); else ShowDesktopMenu();
+        }) { Checked = _desktopMenuVisible, CheckOnClick = false };
         menu.Items.Add(toolbar);
 
         var search = new Forms.ToolStripTextBox { ToolTipText = Localization.Get("SearchDesktop"), Text = SearchBox.Text, AutoSize = false, Width = 210 };
@@ -279,6 +278,8 @@ public partial class MainWindow : Window
         return new Rect(bounds.Left, bounds.Top, bounds.Width, bounds.Height);
     }
 
+    private double GetSelectedMonitorScale() => WindowStyles.GetMonitorScale(GetSelectedWorkArea());
+
     internal Rect DesktopWorkArea => GetSelectedWorkArea();
 
     private void SelectMonitor(string deviceName)
@@ -289,19 +290,28 @@ public partial class MainWindow : Window
         _selectedMonitorDeviceName = screens.Any(s => string.Equals(s.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase))
             ? deviceName : Forms.Screen.PrimaryScreen?.DeviceName ?? string.Empty;
         var nextArea = GetSelectedWorkArea();
+        var nextScale = WindowStyles.GetMonitorScale(nextArea);
         var dx = nextArea.Left - previousArea.Left;
         var dy = nextArea.Top - previousArea.Top;
-        _audioVisualizerLeft = Clamp(_audioVisualizerLeft < 0 ? nextArea.Right - _audioVisualizerWidth - 24 : _audioVisualizerLeft + dx, nextArea.Left, nextArea.Right - _audioVisualizerWidth);
-        _audioVisualizerTop = Clamp(_audioVisualizerTop < 0 ? nextArea.Bottom - _audioVisualizerHeight - 24 : _audioVisualizerTop + dy, nextArea.Top, nextArea.Bottom - _audioVisualizerHeight);
+        _audioVisualizerLeft = Clamp(_audioVisualizerLeft < 0 ? nextArea.Right - _audioVisualizerWidth * nextScale - 24 : _audioVisualizerLeft + dx, nextArea.Left, nextArea.Right - _audioVisualizerWidth * nextScale);
+        _audioVisualizerTop = Clamp(_audioVisualizerTop < 0 ? nextArea.Bottom - _audioVisualizerHeight * nextScale - 24 : _audioVisualizerTop + dy, nextArea.Top, nextArea.Bottom - _audioVisualizerHeight * nextScale);
         foreach (var category in _categories)
         {
-            category.X = Clamp(category.X < 0 ? 12 : category.X, 0, Math.Max(0, nextArea.Width - category.PanelWidth));
-            category.Y = Clamp(category.Y < 0 ? 100 : category.Y, 0, Math.Max(0, nextArea.Height - Math.Max(180, category.PanelHeight)));
+            category.X = Clamp(category.X < 0 ? 12 : category.X, 0, Math.Max(0, nextArea.Width / nextScale - category.PanelWidth));
+            var categoryHeight = double.IsNaN(category.PanelHeight) ? 180 : Math.Max(180, category.PanelHeight);
+            category.Y = Clamp(category.Y < 0 ? 100 : category.Y, 0, Math.Max(0, nextArea.Height / nextScale - categoryHeight));
         }
-        Left = Clamp(Left + dx, nextArea.Left, nextArea.Right - Width);
-        Top = Clamp(Top + dy, nextArea.Top, nextArea.Bottom - Height);
+        var mainBounds = WindowStyles.GetScreenBounds(this);
+        WindowStyles.MoveToScreenPosition(this,
+            Clamp(mainBounds.Left + dx, nextArea.Left, nextArea.Right - mainBounds.Width),
+            Clamp(mainBounds.Top + dy, nextArea.Top, nextArea.Bottom - mainBounds.Height));
+        WindowStyles.SetHostedMonitorScale(this, nextScale);
         foreach (var category in _categories)
-            if (_fenceWindows.TryGetValue(category.Id, out var fence)) fence.MoveToSelectedMonitor();
+            if (_fenceWindows.TryGetValue(category.Id, out var fence))
+            {
+                fence.MoveToSelectedMonitor();
+                fence.ApplyMonitorScale(nextScale);
+            }
         _audioVisualizerWindow?.MoveToSelectedMonitor(_audioVisualizerLeft, _audioVisualizerTop);
         SaveSettings();
     }
@@ -716,7 +726,8 @@ public partial class MainWindow : Window
     private void RefreshBoard()
     {
         var workArea = GetSelectedWorkArea();
-        var areaWidth = workArea.Width - 56;
+        var scale = GetSelectedMonitorScale();
+        var areaWidth = workArea.Width / scale - 56;
         var columns = Math.Max(1, (int)Math.Floor((areaWidth + 20) / 440));
         for (var i = 0; i < _categories.Count; i++)
         {
@@ -726,8 +737,9 @@ public partial class MainWindow : Window
                 _categories[i].Y = 100 + (i / columns) * 265;
             }
             else if (_categories[i].Y < 92) _categories[i].Y = 100;
-            _categories[i].X = Clamp(_categories[i].X, 0, Math.Max(0, workArea.Width - _categories[i].PanelWidth));
-            _categories[i].Y = Clamp(_categories[i].Y, 0, Math.Max(0, workArea.Height - Math.Max(180, _categories[i].PanelHeight)));
+            _categories[i].X = Clamp(_categories[i].X, 0, Math.Max(0, workArea.Width / scale - _categories[i].PanelWidth));
+            var categoryHeight = double.IsNaN(_categories[i].PanelHeight) ? 180 : Math.Max(180, _categories[i].PanelHeight);
+            _categories[i].Y = Clamp(_categories[i].Y, 0, Math.Max(0, workArea.Height / scale - categoryHeight));
         }
         _shownCategories.Clear();
         foreach (var c in _categories.Where(c => c.Visible && (_selectedCategory == null || c.Id == _selectedCategory))) _shownCategories.Add(c);
@@ -756,17 +768,18 @@ public partial class MainWindow : Window
     {
         var category = (sender as FrameworkElement)?.DataContext as CategoryModel;
         if (category == null || e.LeftButton != MouseButtonState.Pressed || !_fenceWindows.TryGetValue(category.Id, out var fence)) return;
-        try
+        try { fence.BeginDesktopDrag(() =>
         {
-            fence.DragMove();
             var work = GetSelectedWorkArea();
-            fence.Left = Math.Max(work.Left, Math.Min(fence.Left, work.Right - fence.ActualWidth));
-            fence.Top = Math.Max(work.Top, Math.Min(fence.Top, work.Bottom - fence.ActualHeight));
-            category.X = Math.Max(0, fence.Left - work.Left);
-            category.Y = Math.Max(0, fence.Top - work.Top);
+            var bounds = WindowStyles.GetScreenBounds(fence);
+            var left = Math.Max(work.Left, Math.Min(bounds.Left, work.Right - bounds.Width));
+            var top = Math.Max(work.Top, Math.Min(bounds.Top, work.Bottom - bounds.Height));
+            WindowStyles.MoveToScreenPosition(fence, left, top);
+            var scale = GetSelectedMonitorScale();
+            category.X = Math.Max(0, (left - work.Left) / scale);
+            category.Y = Math.Max(0, (top - work.Top) / scale);
             SaveSettings();
-        }
-        catch { }
+        }); } catch { }
         e.Handled = true;
     }
 
@@ -1300,9 +1313,11 @@ public sealed class AudioVisualizerWindow : Window
         WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
         AllowsTransparency = true; Background = Brushes.Transparent;
         Topmost = false; ShowActivated = false; ShowInTaskbar = false;
-        SourceInitialized += (_, _) => WindowStyles.HideFromAltTab(this);
-        Loaded += (_, _) => Dispatcher.BeginInvoke(new Action(() => WindowStyles.HideFromAltTab(this)), System.Windows.Threading.DispatcherPriority.Loaded);
-        StateChanged += (_, _) => { if (WindowState == WindowState.Minimized) Dispatcher.BeginInvoke(new Action(KeepVisibleOnDesktop), System.Windows.Threading.DispatcherPriority.ApplicationIdle); };
+        SourceInitialized += (_, _) =>
+        {
+            WindowStyles.HideFromAltTab(this);
+            WindowStyles.PrepareDesktopLayer(this);
+        };
 
         var layout = new Grid();
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(30) });
@@ -1312,7 +1327,7 @@ public sealed class AudioVisualizerWindow : Window
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var title = new TextBlock { Text = "♫  " + Localization.Get("AudioTitle"), FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(Color.FromRgb(72, 56, 70)), VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.SizeAll, ToolTip = Localization.Get("AudioMove") };
         _titleText = title;
-        title.MouseLeftButtonDown += (_, e) => { if (e.LeftButton == MouseButtonState.Pressed) { try { DragMove(); } catch { } SaveBounds(); e.Handled = true; } };
+        title.MouseLeftButtonDown += (_, e) => { if (e.LeftButton == MouseButtonState.Pressed) { WindowStyles.BeginDesktopDrag(this, SaveBounds); e.Handled = true; } };
         header.Children.Add(title);
         var close = new Button { Content = "×", Width = 26, Height = 25, Padding = new Thickness(0), BorderThickness = new Thickness(0), Background = Brushes.Transparent, Foreground = new SolidColorBrush(Color.FromRgb(92, 77, 88)), FontSize = 16, Cursor = Cursors.Hand, ToolTip = Localization.Get("AudioClose") };
         _closeButton = close;
@@ -1330,7 +1345,7 @@ public sealed class AudioVisualizerWindow : Window
         stage.Children.Add(barsPanel);
         var resizeGrip = new Thumb { Width = 18, Height = 18, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Cursor = Cursors.SizeNWSE, Background = Brushes.Transparent, ToolTip = Localization.Get("AudioResize") };
         _resizeGrip = resizeGrip;
-        resizeGrip.DragDelta += (_, e) => { Width = Math.Max(MinWidth, Math.Min(MaxWidth, Width + e.HorizontalChange)); Height = Math.Max(MinHeight, Math.Min(MaxHeight, Height + e.VerticalChange)); ScheduleBoundsSave(); };
+        resizeGrip.DragDelta += (_, e) => { Width = Math.Max(MinWidth, Math.Min(MaxWidth, Width + e.HorizontalChange)); Height = Math.Max(MinHeight, Math.Min(MaxHeight, Height + e.VerticalChange)); WindowStyles.ResizeHostedWindow(this, Width, Height); ScheduleBoundsSave(); };
         stage.Children.Add(resizeGrip);
         Grid.SetRow(stage, 1); layout.Children.Add(stage);
 
@@ -1339,7 +1354,11 @@ public sealed class AudioVisualizerWindow : Window
         _saveBoundsTimer.Tick += (_, _) => { _saveBoundsTimer.Stop(); SaveBounds(); };
         SizeChanged += (_, _) => ScheduleBoundsSave();
         LocationChanged += (_, _) => ScheduleBoundsSave();
-        Loaded += (_, _) => _readyToSave = true;
+        Loaded += (_, _) =>
+        {
+            WindowStyles.SendToDesktopLayer(this);
+            _readyToSave = true;
+        };
         Closed += (_, _) => { _saveBoundsTimer.Stop(); SaveBounds(); Localization.LanguageChanged -= OnLanguageChanged; };
         Localization.LanguageChanged += OnLanguageChanged;
     }
@@ -1358,14 +1377,11 @@ public sealed class AudioVisualizerWindow : Window
     internal void MoveToSelectedMonitor(double left, double top)
     {
         var area = _controller.DesktopWorkArea;
-        Left = Math.Max(area.Left, Math.Min(left, area.Right - Width));
-        Top = Math.Max(area.Top, Math.Min(top, area.Bottom - Height));
-    }
-
-    internal void KeepVisibleOnDesktop()
-    {
-        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-        WindowStyles.SendToDesktopLayer(this);
+        var scale = WindowStyles.GetMonitorScale(area);
+        WindowStyles.SetHostedMonitorScale(this, scale);
+        WindowStyles.MoveToScreenPosition(this,
+            Math.Max(area.Left, Math.Min(left, area.Right - Width * scale)),
+            Math.Max(area.Top, Math.Min(top, area.Bottom - Height * scale)));
     }
 
     private void ScheduleBoundsSave()
@@ -1377,7 +1393,10 @@ public sealed class AudioVisualizerWindow : Window
     private void SaveBounds()
     {
         if (_readyToSave && WindowState == WindowState.Normal)
-            _controller.SaveAudioVisualizerBounds(Left, Top, Width, Height);
+        {
+            var bounds = WindowStyles.GetScreenBounds(this);
+            _controller.SaveAudioVisualizerBounds(bounds.Left, bounds.Top, Width, Height);
+        }
     }
 
     private void OnLanguageChanged(object? sender, EventArgs e)
@@ -1494,9 +1513,34 @@ internal sealed class ConfigurationProfile
 internal static class WindowStyles
 {
     private const int GwlExStyle = -20;
+    private const int GwlStyle = -16;
+    private const int WsChild = 0x40000000;
+    private const int WsVisible = 0x10000000;
     private const int WsExToolWindow = 0x00000080;
     private const int WsExAppWindow = 0x00040000;
     private const uint SwpNoSize = 0x0001, SwpNoMove = 0x0002, SwpNoZOrder = 0x0004, SwpNoActivate = 0x0010, SwpFrameChanged = 0x0020;
+    private const uint SwpShowWindow = 0x0040;
+    private static readonly IntPtr HwndTop = IntPtr.Zero;
+    private static readonly Dictionary<Window, DesktopVisualHost> VisualHosts = new Dictionary<Window, DesktopVisualHost>();
+
+    internal static double GetMonitorScale(Rect workArea)
+    {
+        try
+        {
+            var center = new NativePoint { X = (int)Math.Round(workArea.Left + workArea.Width / 2), Y = (int)Math.Round(workArea.Top + workArea.Height / 2) };
+            var monitor = MonitorFromPoint(center, 2);
+            if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out var dpiX, out _) == 0 && dpiX >= 96)
+                return dpiX / 96.0;
+        }
+        catch { }
+        return 1.0;
+    }
+
+    internal static void SetHostedMonitorScale(Window window, double scale)
+    {
+        if (VisualHosts.TryGetValue(window, out var host)) host.SetMonitorScale(scale);
+    }
+
     internal static void HideFromAltTab(Window window)
     {
         try
@@ -1515,16 +1559,393 @@ internal static class WindowStyles
         {
             var hwnd = new WindowInteropHelper(window).Handle;
             if (hwnd == IntPtr.Zero) return;
-            ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
-            SetWindowPos(hwnd, new IntPtr(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040 | 0x0200);
+            if (!VisualHosts.TryGetValue(window, out var host)) host = CreateVisualHost(window, hwnd);
+            host?.Show();
+            var bounds = GetScreenBounds(window);
+            LogDesktopLayer($"CardHost title='{window.Title}' wrapper={hwnd} host={host?.Handle} bounds={bounds.Left},{bounds.Top}-{bounds.Right},{bounds.Bottom}");
+        }
+        catch (Exception exception) { LogDesktopLayer($"Send exception: {exception}"); }
+    }
+
+    internal static void PrepareDesktopLayer(Window window)
+    {
+        // The WPF top-level HWND stays untouched. Its visual tree is moved into
+        // a WS_CHILD HwndSource only after the Window has completed loading.
+    }
+
+    internal static Rect GetScreenBounds(Window window)
+    {
+        if (VisualHosts.TryGetValue(window, out var host)) return host.Bounds;
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var rect))
+            return new Rect(rect.Left, rect.Top, Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top));
+        return new Rect(window.Left, window.Top, window.ActualWidth, window.ActualHeight);
+    }
+
+    internal static void MoveToScreenPosition(Window window, double screenLeft, double screenTop)
+    {
+        if (VisualHosts.TryGetValue(window, out var hosted))
+        {
+            hosted.MoveToScreenPosition(screenLeft, screenTop);
+            return;
+        }
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        var parent = GetParent(hwnd);
+        if (parent == IntPtr.Zero)
+        {
+            window.Left = screenLeft;
+            window.Top = screenTop;
+            return;
+        }
+
+        var point = new NativePoint { X = (int)Math.Round(screenLeft), Y = (int)Math.Round(screenTop) };
+        if (!ScreenToClient(parent, ref point)) return;
+        SetWindowPos(hwnd, HwndTop, point.X, point.Y, 0, 0, SwpNoSize | SwpNoActivate);
+    }
+
+    internal static void BeginDesktopDrag(Window window, Action? completed = null)
+    {
+        if (VisualHosts.TryGetValue(window, out var host)) host.BeginDrag(completed);
+        else
+        {
+            try { window.DragMove(); completed?.Invoke(); } catch { }
+        }
+    }
+
+    internal static bool HasHostedVisual(Window window) => VisualHosts.ContainsKey(window);
+    internal static void SetHostedVisible(Window window, bool visible)
+    {
+        if (VisualHosts.TryGetValue(window, out var host)) host.SetVisible(visible);
+    }
+    internal static void LogHostVisibility(string title, IntPtr hwnd, bool visible) =>
+        LogDesktopLayer($"Visibility title='{title}' hwnd={hwnd} visible={visible}");
+
+    internal static void ResizeHostedWindow(Window window, double width, double height)
+    {
+        if (VisualHosts.TryGetValue(window, out var host)) host.Resize(width, height);
+    }
+
+    private static DesktopVisualHost? CreateVisualHost(Window window, IntPtr wrapperHwnd)
+    {
+        if (window.Content is not FrameworkElement root) return null;
+        var content = window.Content;
+        HwndSource? source = null;
+        try
+        {
+            var resourceBridge = new ResourceDictionary();
+            resourceBridge.MergedDictionaries.Add(window.Resources);
+            resourceBridge.MergedDictionaries.Add(root.Resources);
+            root.Resources = resourceBridge;
+            root.Language = window.Language;
+            root.SetCurrentValue(FrameworkElement.FlowDirectionProperty, window.FlowDirection);
+            ApplyOpaqueHostBackground(window, root);
+            root.Width = Math.Max(1, window.ActualWidth);
+            root.Height = Math.Max(1, window.ActualHeight);
+            if (!GetWindowRect(wrapperHwnd, out var rect)) return null;
+            var dpi = PresentationSource.FromVisual(window) is HwndSource originalSource
+                ? originalSource.CompositionTarget?.TransformToDevice.M11 ?? 1.0 : 1.0;
+            var parent = FindDesktopLayerHost();
+            if (parent == IntPtr.Zero) return null;
+            var origin = new NativePoint { X = rect.Left, Y = rect.Top };
+            if (!ScreenToClient(parent, ref origin)) return null;
+            window.Content = null;
+            window.Hide();
+            var parameters = new HwndSourceParameters("DeskSortCategoryHost", Math.Max(1, rect.Right - rect.Left), Math.Max(1, rect.Bottom - rect.Top))
+            {
+                ParentWindow = parent,
+                PositionX = origin.X,
+                PositionY = origin.Y,
+                WindowStyle = WsChild | WsVisible,
+                ExtendedWindowStyle = WsExToolWindow,
+                UsesPerPixelOpacity = false
+            };
+            source = new HwndSource(parameters) { RootVisual = root };
+            var host = new DesktopVisualHost(window, source, parent, dpi);
+            VisualHosts[window] = host;
+            PropertyChangedEventHandler? modelBackgroundChanged = null;
+            if (window is FenceWindow fenceWindow)
+            {
+                modelBackgroundChanged = (_, args) =>
+                {
+                    if (args.PropertyName == nameof(CategoryModel.PanelBackgroundBrush) || args.PropertyName == nameof(CategoryModel.PanelBrush))
+                        ApplyOpaqueHostBackground(window, root);
+                };
+                fenceWindow.Model.PropertyChanged += modelBackgroundChanged;
+            }
+            window.LocationChanged += (_, _) =>
+            {
+                if (VisualHosts.ContainsKey(window))
+                {
+                    var bounds = GetWrapperScreenBounds(window);
+                    host.MoveToScreenPosition(bounds.Left, bounds.Top);
+                }
+            };
+            window.Closed += (_, _) =>
+            {
+                if (window is FenceWindow closedFence && modelBackgroundChanged != null)
+                    closedFence.Model.PropertyChanged -= modelBackgroundChanged;
+                host.Dispose(); VisualHosts.Remove(window);
+            };
+            GC.KeepAlive(content);
+            LogDesktopLayer($"Created bounded HwndSource title='{window.Title}' wrapper={wrapperHwnd} host={source.Handle} parent={Describe(parent)} bounds={rect.Left},{rect.Top}-{rect.Right},{rect.Bottom}");
+            return host;
+        }
+        catch (Exception exception)
+        {
+            try { if (source != null) { source.RootVisual = null; source.Dispose(); } } catch { }
+            try { window.Content = content; window.Show(); } catch { }
+            LogDesktopLayer($"CardHost fallback title='{window.Title}' error={exception}");
+            return null;
+        }
+    }
+
+    private static void ApplyOpaqueHostBackground(Window window, FrameworkElement root)
+    {
+        Brush background = window is FenceWindow fence
+            ? MakeOpaqueBrush(fence.Model.PanelBackgroundBrush)
+            : window is AudioVisualizerWindow
+                ? new SolidColorBrush(Color.FromRgb(248, 244, 247))
+                : new SolidColorBrush(Color.FromRgb(246, 245, 241));
+        if (root is Border border) border.Background = background;
+        else if (root is Panel panel) panel.Background = background;
+    }
+
+    private static Brush MakeOpaqueBrush(Brush source)
+    {
+        if (source is SolidColorBrush solid)
+            return new SolidColorBrush(Color.FromRgb(solid.Color.R, solid.Color.G, solid.Color.B));
+        if (source is ImageBrush image)
+        {
+            var clone = image.Clone();
+            clone.Opacity = 1;
+            return clone;
+        }
+        return new SolidColorBrush(Color.FromRgb(236, 235, 228));
+    }
+
+    private static Rect GetWrapperScreenBounds(Window window)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        return hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var rect)
+            ? new Rect(rect.Left, rect.Top, Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top))
+            : new Rect(window.Left, window.Top, window.ActualWidth, window.ActualHeight);
+    }
+
+    private static IntPtr FindDesktopLayerHost()
+    {
+        var progman = FindWindow("Progman", null);
+        var progmanRect = default(NativeRect);
+        var hasProgmanRect = progman != IntPtr.Zero && GetWindowRect(progman, out progmanRect);
+        var candidates = new List<IntPtr>();
+        var callback = new EnumWindowsProc((hwnd, _) =>
+        {
+            if (hwnd == progman) return false;
+            if (GetWindowClass(hwnd) != "WorkerW" || !IsWindowVisible(hwnd)) return true;
+            if (!GetWindowRect(hwnd, out var rect)) return true;
+            if (hasProgmanRect && rect.Left == progmanRect.Left && rect.Top == progmanRect.Top &&
+                rect.Right == progmanRect.Right && rect.Bottom == progmanRect.Bottom)
+                candidates.Add(hwnd);
+            return true;
+        });
+        EnumWindows(callback, IntPtr.Zero);
+        GC.KeepAlive(callback);
+        if (candidates.Count > 0) return candidates[0];
+        if (progman != IntPtr.Zero) return progman;
+        var shellWindow = GetShellWindow();
+        if (shellWindow != IntPtr.Zero) return shellWindow;
+        return GetDesktopWindow();
+    }
+
+    private static string GetWindowClass(IntPtr hwnd)
+    {
+        var className = new StringBuilder(128);
+        return GetClassName(hwnd, className, className.Capacity) == 0 ? string.Empty : className.ToString();
+    }
+
+    private static string Describe(IntPtr hwnd) => hwnd == IntPtr.Zero ? "<null>" : $"{GetWindowClass(hwnd)}:{hwnd}";
+
+    private static string GetWindowBounds(IntPtr hwnd)
+    {
+        return hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var rect)
+            ? $"{rect.Left},{rect.Top}-{rect.Right},{rect.Bottom}"
+            : "<unknown>";
+    }
+
+    private static void LogDesktopLayer(string message)
+    {
+#if DEBUG
+        try
+        {
+            var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskSort");
+            Directory.CreateDirectory(directory);
+            File.AppendAllText(Path.Combine(directory, "desktop-layer.log"), $"{DateTime.Now:O} {message}{Environment.NewLine}");
         }
         catch { }
+#endif
     }
+
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)] private static extern int GetWindowLong(IntPtr hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)] private static extern int SetWindowLong(IntPtr hwnd, int index, int value);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string className, string? windowName);
+    [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetDesktopWindow();
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder className, int maxCount);
+    [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetParent(IntPtr child, IntPtr newParent);
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref NativePoint point);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(NativePoint point);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(NativePoint point, uint flags);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+    [StructLayout(LayoutKind.Sequential)] private struct NativePoint { internal int X; internal int Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct NativeRect { internal int Left; internal int Top; internal int Right; internal int Bottom; }
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 }
+
+internal sealed class DesktopVisualHost : IDisposable
+{
+    private readonly Window _window;
+    private readonly HwndSource _source;
+    private double _dpi;
+    private readonly double _cornerRadiusDip;
+    private bool _dragging;
+    private Point _lastCursor;
+
+    internal DesktopVisualHost(Window window, HwndSource source, IntPtr parent, double dpi)
+    {
+        _window = window; _source = source; Parent = parent; _dpi = Math.Max(0.5, dpi);
+        _cornerRadiusDip = window is FenceWindow ? 18 : window is AudioVisualizerWindow ? 22 : 16;
+        _source.AddHook(DpiChangedHook);
+        ApplyNativeRoundedRegion();
+    }
+
+    internal void SetMonitorScale(double scale)
+    {
+        if (scale <= 0) return;
+        _dpi = scale;
+        if (_window.ActualWidth > 0 && _window.ActualHeight > 0)
+            Resize(_window.ActualWidth, _window.ActualHeight);
+    }
+
+    private IntPtr DpiChangedHook(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message == 0x02E0)
+        {
+            var dpiX = (uint)(wParam.ToInt64() & 0xFFFF);
+            if (dpiX >= 96)
+            {
+                _dpi = dpiX / 96.0;
+                _source.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_window.ActualWidth > 0 && _window.ActualHeight > 0)
+                        Resize(_window.ActualWidth, _window.ActualHeight);
+                }), System.Windows.Threading.DispatcherPriority.Loaded);
+            }
+        }
+        return IntPtr.Zero;
+    }
+
+    internal IntPtr Handle => _source.Handle;
+    internal IntPtr Parent { get; }
+    internal Rect Bounds
+    {
+        get
+        {
+            if (GetWindowRect(Handle, out var rect)) return new Rect(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
+            return Rect.Empty;
+        }
+    }
+
+    internal void Show() => SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0,
+        0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0040);
+
+    internal void SetVisible(bool visible)
+    {
+        ShowWindow(Handle, visible ? 4 : 0);
+        WindowStyles.LogHostVisibility(_window.Title, Handle, visible);
+    }
+
+    internal void MoveToScreenPosition(double left, double top)
+    {
+        var point = new NativePoint { X = (int)Math.Round(left), Y = (int)Math.Round(top) };
+        if (ScreenToClient(Parent, ref point)) SetWindowPos(Handle, IntPtr.Zero, point.X, point.Y, 0, 0, 0x0001 | 0x0010 | 0x0004);
+    }
+
+    internal void Resize(double widthDip, double heightDip)
+    {
+        if (_source.RootVisual is FrameworkElement root)
+        {
+            root.Width = Math.Max(1, widthDip);
+            root.Height = Math.Max(1, heightDip);
+            root.InvalidateMeasure();
+            root.InvalidateArrange();
+            root.UpdateLayout();
+        }
+        SetWindowPos(Handle, IntPtr.Zero, 0, 0,
+            Math.Max(1, (int)Math.Round(widthDip * _dpi)), Math.Max(1, (int)Math.Round(heightDip * _dpi)), 0x0002 | 0x0010 | 0x0004);
+        ApplyNativeRoundedRegion();
+    }
+
+    private void ApplyNativeRoundedRegion()
+    {
+        if (!GetWindowRect(Handle, out var rect)) return;
+        var width = Math.Max(1, rect.Right - rect.Left); var height = Math.Max(1, rect.Bottom - rect.Top);
+        var diameter = Math.Max(2, (int)Math.Round(_cornerRadiusDip * 2 * _dpi));
+        var region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        if (region == IntPtr.Zero) return;
+        if (SetWindowRgn(Handle, region, true) == 0) DeleteObject(region);
+    }
+
+    internal void BeginDrag(Action? completed)
+    {
+        if (_dragging || !GetCursorPos(out var cursor)) return;
+        _dragging = true; _lastCursor = new Point(cursor.X, cursor.Y);
+        var root = _source.RootVisual as UIElement;
+        if (root == null) { _dragging = false; return; }
+        Mouse.Capture(root, CaptureMode.SubTree);
+        MouseEventHandler move = null!;
+        MouseButtonEventHandler up = null!;
+        move = (_, e) =>
+        {
+            if (!_dragging || !GetCursorPos(out var current)) return;
+            var dx = current.X - _lastCursor.X; var dy = current.Y - _lastCursor.Y;
+            _lastCursor = new Point(current.X, current.Y);
+            var bounds = Bounds;
+            MoveToScreenPosition(bounds.Left + dx, bounds.Top + dy);
+            e.Handled = true;
+        };
+        up = (_, e) =>
+        {
+            if (!_dragging) return;
+            _dragging = false; Mouse.Capture(null);
+            root.MouseMove -= move; root.MouseLeftButtonUp -= up;
+            completed?.Invoke(); e.Handled = true;
+        };
+        root.MouseMove += move; root.MouseLeftButtonUp += up;
+    }
+
+    public void Dispose()
+    {
+        try { _source.RemoveHook(DpiChangedHook); _source.RootVisual = null; _source.Dispose(); } catch { }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct NativePoint { internal int X; internal int Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct NativeRect { internal int Left; internal int Top; internal int Right; internal int Bottom; }
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out NativePoint point);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref NativePoint point);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight);
+    [DllImport("user32.dll", SetLastError = true)] private static extern int SetWindowRgn(IntPtr hwnd, IntPtr region, bool redraw);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern bool DeleteObject(IntPtr handle);
+}
+
 internal sealed class ItemIconTransformData
 {
     public double Scale { get; set; } = 1.0; public double PositionX { get; set; } = 0.5; public double PositionY { get; set; } = 0.5;
@@ -1565,21 +1986,24 @@ public sealed class FenceWindow : Window
     private readonly System.Windows.Threading.DispatcherTimer _resizeSaveTimer;
     public CategoryModel Model { get; }
 
+    internal void BeginDesktopDrag(Action completed) => WindowStyles.BeginDesktopDrag(this, completed);
+
     public FenceWindow(MainWindow controller, CategoryModel model)
     {
         _controller = controller; Model = model;
         _resizeSaveTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
         _resizeSaveTimer.Tick += (_, _) => { _resizeSaveTimer.Stop(); _controller.SaveSettings(); };
         var area = controller.DesktopWorkArea;
+        var monitorScale = WindowStyles.GetMonitorScale(area);
         Title = model.Name;
         Width = model.PanelWidth;
         SizeToContent = model.IsExpanded && !double.IsNaN(model.PanelHeight) ? SizeToContent.Manual : SizeToContent.Height;
-        if (SizeToContent == SizeToContent.Manual) Height = model.PanelHeight + 17;
-        MaxHeight = Math.Max(260, area.Height - 24);
+        if (SizeToContent == SizeToContent.Manual) Height = model.PanelHeight;
+        MaxHeight = Math.Max(180, area.Height / monitorScale - 24);
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.CanResize;
         MinWidth = 300;
-        MaxWidth = Math.Max(320, Math.Min(1000, area.Width));
+        MaxWidth = Math.Max(300, Math.Min(1000, area.Width / monitorScale - 24));
         AllowsTransparency = true;
         Background = Brushes.Transparent;
         Topmost = false;
@@ -1598,7 +2022,12 @@ public sealed class FenceWindow : Window
         roundedRoot.SizeChanged += (_, _) => ClipRoundedWindow();
         Content = roundedRoot;
         DataContext = model;
-        SourceInitialized += (_, _) => { ApplyNativeRoundedRegion(); WindowStyles.HideFromAltTab(this); };
+        SourceInitialized += (_, _) =>
+        {
+            ApplyNativeRoundedRegion();
+            WindowStyles.HideFromAltTab(this);
+            WindowStyles.PrepareDesktopLayer(this);
+        };
         SizeChanged += (_, _) =>
         {
             ApplyNativeRoundedRegion();
@@ -1607,23 +2036,29 @@ public sealed class FenceWindow : Window
                 Model.PanelWidth = ActualWidth;
             }
             if (_loadedForResize && Model.IsExpanded && SizeToContent == SizeToContent.Manual)
-                Model.PanelHeight = Math.Max(180, ActualHeight - 17);
+                Model.PanelHeight = Math.Max(180, ActualHeight);
             if (_loadedForResize) { _resizeSaveTimer.Stop(); _resizeSaveTimer.Start(); }
         };
-        Loaded += (_, _) => Dispatcher.BeginInvoke(new Action(() => { ApplyNativeRoundedRegion(); WindowStyles.HideFromAltTab(this); }), System.Windows.Threading.DispatcherPriority.Loaded);
-        StateChanged += (_, _) => { if (WindowState == WindowState.Minimized) Dispatcher.BeginInvoke(new Action(KeepVisibleOnDesktop), System.Windows.Threading.DispatcherPriority.ApplicationIdle); };
+        Loaded += (_, _) => Dispatcher.BeginInvoke(new Action(ApplyNativeRoundedRegion), System.Windows.Threading.DispatcherPriority.Loaded);
         Closed += (_, _) => { _resizeSaveTimer.Stop(); Model.StopSlideshow(); _controller.SaveSettings(); };
         Loaded += (_, _) =>
         {
             Model.StartSlideshow();
             if (Model.IsExpanded && double.IsNaN(Model.PanelHeight))
             {
-                Model.PanelHeight = Math.Max(180, ActualHeight - 17);
+                Model.PanelHeight = Math.Max(180, ActualHeight);
                 SizeToContent = SizeToContent.Manual;
-                Height = Model.PanelHeight + 17;
+                Height = Model.PanelHeight;
             }
             _loadedForResize = true;
-            if (Top + ActualHeight > area.Bottom) Top = Math.Max(area.Top, area.Bottom - ActualHeight);
+            var bounds = WindowStyles.GetScreenBounds(this);
+            if (bounds.Bottom > area.Bottom)
+                WindowStyles.MoveToScreenPosition(this, bounds.Left, Math.Max(area.Top, area.Bottom - bounds.Height));
+            WindowStyles.SendToDesktopLayer(this);
+            WindowStyles.SetHostedMonitorScale(this, monitorScale);
+            WindowStyles.MoveToScreenPosition(this,
+                area.Left + Math.Max(0, Model.X) * monitorScale,
+                area.Top + Math.Max(0, Model.Y) * monitorScale);
         };
         model.PropertyChanged += (_, args) => { if (args.PropertyName == nameof(CategoryModel.Name)) Title = model.Name; };
     }
@@ -1631,14 +2066,31 @@ public sealed class FenceWindow : Window
     internal void MoveToSelectedMonitor()
     {
         var area = _controller.DesktopWorkArea;
-        Left = area.Left + Math.Max(0, Model.X);
-        Top = area.Top + Math.Max(0, Model.Y);
+        var scale = WindowStyles.GetMonitorScale(area);
+        WindowStyles.MoveToScreenPosition(this,
+            area.Left + Math.Max(0, Model.X) * scale,
+            area.Top + Math.Max(0, Model.Y) * scale);
     }
 
-    internal void KeepVisibleOnDesktop()
+    internal void ApplyMonitorScale(double scale)
     {
-        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-        WindowStyles.SendToDesktopLayer(this);
+        var area = _controller.DesktopWorkArea;
+        WindowStyles.SetHostedMonitorScale(this, scale);
+        MaxWidth = Math.Max(MinWidth, Math.Min(1000, area.Width / scale - 24));
+        MaxHeight = Math.Max(MinHeight, area.Height / scale - 24);
+        var width = Math.Max(MinWidth, Math.Min(MaxWidth, Model.PanelWidth));
+        if (Math.Abs(Width - width) > 0.5) Width = width;
+        Model.PanelWidth = width;
+        if (!double.IsNaN(Model.PanelHeight))
+        {
+            var height = Math.Max(180, Math.Min(MaxHeight, Model.PanelHeight));
+            if (Model.IsExpanded && SizeToContent == SizeToContent.Manual && Math.Abs(Height - height) > 0.5) Height = height;
+            Model.PanelHeight = height;
+        }
+        var hostHeight = Model.IsExpanded
+            ? (double.IsNaN(Model.PanelHeight) ? Math.Max(1, ActualHeight) : Math.Max(180, Model.PanelHeight))
+            : Math.Max(1, ActualHeight);
+        WindowStyles.ResizeHostedWindow(this, width, hostHeight);
     }
 
     private void ApplyNativeRoundedRegion()
@@ -1668,8 +2120,9 @@ public sealed class FenceWindow : Window
         SizeToContent = SizeToContent.Manual;
         Width = Math.Max(MinWidth, Math.Min(MaxWidth, Width + horizontalChange));
         Height = Math.Max(MinHeight, Math.Min(MaxHeight, Height + verticalChange));
+        WindowStyles.ResizeHostedWindow(this, Width, Height);
         Model.PanelWidth = Width;
-        Model.PanelHeight = Math.Max(180, Height - 17);
+        Model.PanelHeight = Math.Max(180, Height);
         ApplyNativeRoundedRegion();
         _resizeSaveTimer.Stop(); _resizeSaveTimer.Start();
     }
@@ -1677,19 +2130,27 @@ public sealed class FenceWindow : Window
     public void RefreshSize()
     {
         if (!Model.IsExpanded) SizeToContent = SizeToContent.Height;
-        else if (!double.IsNaN(Model.PanelHeight)) { SizeToContent = SizeToContent.Manual; Height = Model.PanelHeight + 17; }
+        else if (!double.IsNaN(Model.PanelHeight)) { SizeToContent = SizeToContent.Manual; Height = Model.PanelHeight; }
         else
         {
             SizeToContent = SizeToContent.Height;
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (!Model.IsExpanded || SizeToContent != SizeToContent.Height) return;
-                Model.PanelHeight = Math.Max(180, ActualHeight - 17);
+                Model.PanelHeight = Math.Max(180, ActualHeight);
                 SizeToContent = SizeToContent.Manual;
-                Height = Model.PanelHeight + 17;
+                Height = Model.PanelHeight;
             }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         }
         InvalidateMeasure(); UpdateLayout();
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            var width = Model.PanelWidth;
+            var height = Model.IsExpanded
+                ? (!double.IsNaN(Model.PanelHeight) ? Model.PanelHeight : Math.Max(180, ActualHeight))
+                : 84;
+            WindowStyles.ResizeHostedWindow(this, width, height);
+        }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
     }
 }
 }

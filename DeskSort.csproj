@@ -13,6 +13,7 @@
     <ApplicationIcon>assets\DeskSort.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="prototypes/**/*.cs" />
     <Content Include="assets\SakuraFrame.png" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="assets\DefaultBackgrounds\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
